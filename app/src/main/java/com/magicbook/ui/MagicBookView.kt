@@ -11,6 +11,7 @@ import android.text.TextPaint
 import android.util.TypedValue
 import android.view.MotionEvent
 import android.view.View
+import com.magicbook.epd.DeviceProfile
 import com.magicbook.ink.Stroke
 
 /**
@@ -45,8 +46,14 @@ class MagicBookView(context: Context) : View(context) {
     var idleTimeoutMs = 2000L
     var fadeIntervalMs = 300L
     var fadeColors = intArrayOf(0xFF000000.toInt(), 0xFF5A5A5A.toInt(), 0xFF9E9E9E.toInt(), 0xFFD0D0D0.toInt())
-    var revealTickMs = 90L
-    var revealChunkChars = 3
+    var revealTickMs = 130L      // 羽毛笔书写节奏:每拍出 revealChunkChars 个字
+    var revealChunkChars = 2
+
+    // ---- 屏幕类型与配色 ----
+    /** 非墨水屏:羊皮纸背景 + 深褐老墨水;墨水屏:纯白底黑墨保对比度。 */
+    private val onParchment = !DeviceProfile.isEink
+    private val inkColor = if (onParchment) Parchment.INK_COLOR else Color.BLACK
+    private var parchmentBitmap: android.graphics.Bitmap? = null
 
     // ---- 笔迹 ----
     private val strokes = mutableListOf<Stroke>()
@@ -60,21 +67,24 @@ class MagicBookView(context: Context) : View(context) {
     private val dirtyRect = android.graphics.Rect()
 
     private val inkPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.BLACK
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
         strokeJoin = Paint.Join.ROUND
-    }
+    }.also { it.color = 0 } // 真正的颜色在 init 里统一设为 inkColor
 
     // ---- 渐隐 ----
     /**
-     * STROKE_BY_STROKE(默认): 按书写顺序逐笔被纸"喝掉"。只有黑→白变化,
+     * STROKE_BY_STROKE(墨水屏默认): 按书写顺序逐笔被纸"喝掉"。只有黑→白变化,
      *   墨水屏走快速波形不闪屏,且每步只局部刷新该笔的包围盒。
+     * ALPHA_SMOOTH(普通屏默认): 真正的平滑透明度淡出,墨水一点点渗进纸里。
      * GRAY_STEPS: 灰度阶梯渐隐。灰阶变化在多数墨水屏上强制慢波形,会闪,慎用。
      */
-    enum class FadeStyle { STROKE_BY_STROKE, GRAY_STEPS }
-    var fadeStyle = FadeStyle.STROKE_BY_STROKE
+    enum class FadeStyle { STROKE_BY_STROKE, ALPHA_SMOOTH, GRAY_STEPS }
+    var fadeStyle = if (DeviceProfile.isEink) FadeStyle.STROKE_BY_STROKE else FadeStyle.ALPHA_SMOOTH
     var fadeStrokeIntervalMs = 110L
+    var fadeSmoothDurationMs = 1400L
+    private val fadeSmoothTickMs = 33L
+    private var fadeAlpha = 255
 
     private var fadeStep = -1
     private var onFadeDone: (() -> Unit)? = null
@@ -88,6 +98,17 @@ class MagicBookView(context: Context) : View(context) {
                         invalidateStrokeBounds(removed)
                     }
                     if (strokes.isEmpty()) finishFade() else postDelayed(this, fadeStrokeIntervalMs)
+                }
+                FadeStyle.ALPHA_SMOOTH -> {
+                    fadeAlpha -= (255L * fadeSmoothTickMs / fadeSmoothDurationMs).toInt().coerceAtLeast(1)
+                    if (fadeAlpha <= 0) {
+                        strokes.clear()
+                        bakeAllStrokes()
+                        finishFade()
+                    } else {
+                        invalidate()
+                        postDelayed(this, fadeSmoothTickMs)
+                    }
                 }
                 FadeStyle.GRAY_STEPS -> {
                     fadeStep++
@@ -149,12 +170,10 @@ class MagicBookView(context: Context) : View(context) {
 
     private var pagePadding = dp(36f)
     private val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.BLACK
         textSize = sp(24f)
         typeface = loadMagicTypeface()
     }
     private val hintPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFFBBBBBB.toInt()
         textSize = sp(18f)
         textAlign = Paint.Align.CENTER
         typeface = textPaint.typeface
@@ -176,6 +195,11 @@ class MagicBookView(context: Context) : View(context) {
                 inkCanvas = Canvas(it)
             }
             bakeAllStrokes()
+            // 羊皮纸背景(仅非墨水屏)
+            if (onParchment) {
+                parchmentBitmap?.recycle()
+                parchmentBitmap = Parchment.render(w, h)
+            }
         }
     }
 
@@ -183,7 +207,7 @@ class MagicBookView(context: Context) : View(context) {
     private fun bakeAllStrokes() {
         val c = inkCanvas ?: return
         c.drawColor(Color.TRANSPARENT, android.graphics.PorterDuff.Mode.CLEAR)
-        inkPaint.color = Color.BLACK
+        inkPaint.color = inkColor
         for (s in strokes) {
             inkPaint.strokeWidth = baseStrokeWidth * (0.6f + 0.8f * s.avgPressure())
             c.drawPath(s.path(), inkPaint)
@@ -192,7 +216,7 @@ class MagicBookView(context: Context) : View(context) {
 
     private fun bakeStroke(s: Stroke) {
         val c = inkCanvas ?: return
-        inkPaint.color = Color.BLACK
+        inkPaint.color = inkColor
         inkPaint.strokeWidth = baseStrokeWidth * (0.6f + 0.8f * s.avgPressure())
         c.drawPath(s.path(), inkPaint)
     }
@@ -234,7 +258,10 @@ class MagicBookView(context: Context) : View(context) {
     }
 
     init {
-        setBackgroundColor(Color.WHITE)
+        setBackgroundColor(if (onParchment) Parchment.BASE_COLOR else Color.WHITE)
+        inkPaint.color = inkColor
+        textPaint.color = inkColor
+        hintPaint.color = if (onParchment) Parchment.HINT_COLOR else 0xFFBBBBBB.toInt()
         keepScreenOn = true
     }
 
@@ -319,6 +346,10 @@ class MagicBookView(context: Context) : View(context) {
         onFadeDone = onDone
         when (fadeStyle) {
             FadeStyle.STROKE_BY_STROKE -> postDelayed(fadeRunnable, fadeStrokeIntervalMs)
+            FadeStyle.ALPHA_SMOOTH -> {
+                fadeAlpha = 255
+                postDelayed(fadeRunnable, fadeSmoothTickMs)
+            }
             FadeStyle.GRAY_STEPS -> {
                 fadeStep = 0
                 invalidateAllStrokeBounds()
@@ -380,13 +411,14 @@ class MagicBookView(context: Context) : View(context) {
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
+        parchmentBitmap?.let { canvas.drawBitmap(it, 0f, 0f, null) }
         when (mode) {
             Mode.WRITING -> {
                 if (strokes.isEmpty() && currentStroke == null) drawHint(canvas)
                 // 已完成笔迹来自烘焙位图,只有当前一笔按路径实画
                 inkBitmap?.let { canvas.drawBitmap(it, 0f, 0f, null) }
                 currentStroke?.let { s ->
-                    inkPaint.color = Color.BLACK
+                    inkPaint.color = inkColor
                     inkPaint.strokeWidth = baseStrokeWidth * (0.6f + 0.8f * s.avgPressure())
                     canvas.drawPath(s.path(), inkPaint)
                 }
@@ -394,6 +426,13 @@ class MagicBookView(context: Context) : View(context) {
             Mode.FADING -> when (fadeStyle) {
                 FadeStyle.STROKE_BY_STROKE ->
                     inkBitmap?.let { canvas.drawBitmap(it, 0f, 0f, null) }
+                FadeStyle.ALPHA_SMOOTH -> {
+                    val a = fadeAlpha.coerceIn(0, 255)
+                    drawStrokes(
+                        canvas,
+                        Color.argb(a, Color.red(inkColor), Color.green(inkColor), Color.blue(inkColor))
+                    )
+                }
                 FadeStyle.GRAY_STEPS -> {
                     val color = fadeColors.getOrElse(fadeStep) { fadeColors.last() }
                     drawStrokes(canvas, color)
@@ -409,7 +448,7 @@ class MagicBookView(context: Context) : View(context) {
             inkPaint.strokeWidth = baseStrokeWidth * (0.6f + 0.8f * stroke.avgPressure())
             canvas.drawPath(stroke.path(), inkPaint)
         }
-        inkPaint.color = Color.BLACK
+        inkPaint.color = inkColor
     }
 
     private fun drawHint(canvas: Canvas) {
@@ -451,8 +490,9 @@ class MagicBookView(context: Context) : View(context) {
     private fun rebuildAnswerLayout() {
         visibleText = answerText.substring(0, visibleChars)
         val textWidth = (width - 2 * pagePadding).toInt().coerceAtLeast(1)
+        // 左对齐:逐字浮现时已出的字不会因新字加入而移位(居中会向两边"扩散")
         answerLayout = StaticLayout.Builder.obtain(visibleText, 0, visibleText.length, textPaint, textWidth)
-            .setAlignment(Layout.Alignment.ALIGN_CENTER)
+            .setAlignment(Layout.Alignment.ALIGN_NORMAL)
             .setLineSpacing(textPaint.textSize * 0.3f, 1.12f)
             .build()
     }
