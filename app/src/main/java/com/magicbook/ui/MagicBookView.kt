@@ -54,6 +54,11 @@ class MagicBookView(context: Context) : View(context) {
     private var stylusSeen = false
     val baseStrokeWidth: Float = dp(2.2f)
 
+    // 已完成笔迹烘焙到位图,onDraw 只画位图 + 当前一笔,避免每帧重画全部路径
+    private var inkBitmap: android.graphics.Bitmap? = null
+    private var inkCanvas: Canvas? = null
+    private val dirtyRect = android.graphics.Rect()
+
     private val inkPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.BLACK
         style = Paint.Style.STROKE
@@ -62,23 +67,65 @@ class MagicBookView(context: Context) : View(context) {
     }
 
     // ---- 渐隐 ----
+    /**
+     * STROKE_BY_STROKE(默认): 按书写顺序逐笔被纸"喝掉"。只有黑→白变化,
+     *   墨水屏走快速波形不闪屏,且每步只局部刷新该笔的包围盒。
+     * GRAY_STEPS: 灰度阶梯渐隐。灰阶变化在多数墨水屏上强制慢波形,会闪,慎用。
+     */
+    enum class FadeStyle { STROKE_BY_STROKE, GRAY_STEPS }
+    var fadeStyle = FadeStyle.STROKE_BY_STROKE
+    var fadeStrokeIntervalMs = 110L
+
     private var fadeStep = -1
     private var onFadeDone: (() -> Unit)? = null
     private val fadeRunnable = object : Runnable {
         override fun run() {
-            fadeStep++
-            if (fadeStep >= fadeColors.size) {
-                strokes.clear()
-                fadeStep = -1
-                invalidate()
-                val cb = onFadeDone
-                onFadeDone = null
-                cb?.invoke()
-            } else {
-                invalidate()
-                postDelayed(this, fadeIntervalMs)
+            when (fadeStyle) {
+                FadeStyle.STROKE_BY_STROKE -> {
+                    val removed = strokes.removeFirstOrNull()
+                    if (removed != null) {
+                        bakeAllStrokes()
+                        invalidateStrokeBounds(removed)
+                    }
+                    if (strokes.isEmpty()) finishFade() else postDelayed(this, fadeStrokeIntervalMs)
+                }
+                FadeStyle.GRAY_STEPS -> {
+                    fadeStep++
+                    if (fadeStep >= fadeColors.size) {
+                        strokes.clear()
+                        bakeAllStrokes()
+                        finishFade()
+                    } else {
+                        invalidateAllStrokeBounds()
+                        postDelayed(this, fadeIntervalMs)
+                    }
+                }
             }
         }
+    }
+
+    private fun finishFade() {
+        fadeStep = -1
+        invalidate() // 结束时一次完整重绘,交给 EpdRefresher 决定是否全刷清残影
+        val cb = onFadeDone
+        onFadeDone = null
+        cb?.invoke()
+    }
+
+    private val boundsF = android.graphics.RectF()
+
+    private fun invalidateStrokeBounds(s: Stroke) {
+        s.path().computeBounds(boundsF, true)
+        val m = (baseStrokeWidth * 4).toInt() + 4
+        dirtyRect.set(
+            boundsF.left.toInt() - m, boundsF.top.toInt() - m,
+            boundsF.right.toInt() + m, boundsF.bottom.toInt() + m
+        )
+        invalidate(dirtyRect)
+    }
+
+    private fun invalidateAllStrokeBounds() {
+        for (s in strokes) invalidateStrokeBounds(s)
     }
 
     // ---- 答案 ----
@@ -115,6 +162,43 @@ class MagicBookView(context: Context) : View(context) {
         hintPaint.textSize = shortEdge * hintTextRatio
         pagePadding = shortEdge * pagePaddingRatio
         if (answerLayout != null) rebuildAnswerLayout()
+
+        // 笔迹烘焙层
+        if (w > 0 && h > 0) {
+            inkBitmap?.recycle()
+            inkBitmap = android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888).also {
+                inkCanvas = Canvas(it)
+            }
+            bakeAllStrokes()
+        }
+    }
+
+    /** 把全部已完成笔迹重新烘焙进位图(尺寸变化/清屏时用)。 */
+    private fun bakeAllStrokes() {
+        val c = inkCanvas ?: return
+        c.drawColor(Color.TRANSPARENT, android.graphics.PorterDuff.Mode.CLEAR)
+        inkPaint.color = Color.BLACK
+        for (s in strokes) {
+            inkPaint.strokeWidth = baseStrokeWidth * (0.6f + 0.8f * s.avgPressure())
+            c.drawPath(s.path(), inkPaint)
+        }
+    }
+
+    private fun bakeStroke(s: Stroke) {
+        val c = inkCanvas ?: return
+        inkPaint.color = Color.BLACK
+        inkPaint.strokeWidth = baseStrokeWidth * (0.6f + 0.8f * s.avgPressure())
+        c.drawPath(s.path(), inkPaint)
+    }
+
+    /** 只无效化新增线段附近的区域,墨水屏按损伤区域做局部刷新,这是降低书写延迟的关键。 */
+    private fun invalidateSegment(x0: Float, y0: Float, x1: Float, y1: Float) {
+        val m = (baseStrokeWidth * 4).toInt() + 4
+        dirtyRect.set(
+            (minOf(x0, x1)).toInt() - m, (minOf(y0, y1)).toInt() - m,
+            (maxOf(x0, x1)).toInt() + m, (maxOf(y0, y1)).toInt() + m
+        )
+        invalidate(dirtyRect)
     }
 
     private val revealRunnable = object : Runnable {
@@ -169,6 +253,8 @@ class MagicBookView(context: Context) : View(context) {
 
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                // 绕过系统输入事件合批,降低落笔到出墨的延迟
+                requestUnbufferedDispatch(event)
                 if (mode == Mode.ANSWERING) {
                     // 在答案页落笔 → 清答案,开始追问
                     clearAnswer()
@@ -180,17 +266,27 @@ class MagicBookView(context: Context) : View(context) {
                     it.add(event.x, event.y, event.pressure, event.eventTime)
                     strokes.add(it)
                 }
-                invalidate()
+                invalidateSegment(event.x, event.y, event.x, event.y)
             }
             MotionEvent.ACTION_MOVE -> {
                 val s = currentStroke ?: return true
+                val fromX = s.points.last().x
+                val fromY = s.points.last().y
+                var minX = fromX; var minY = fromY; var maxX = fromX; var maxY = fromY
                 for (i in 0 until event.historySize) {
-                    s.add(event.getHistoricalX(i), event.getHistoricalY(i), event.getHistoricalPressure(i), event.getHistoricalEventTime(i))
+                    val hx = event.getHistoricalX(i); val hy = event.getHistoricalY(i)
+                    s.add(hx, hy, event.getHistoricalPressure(i), event.getHistoricalEventTime(i))
+                    if (hx < minX) minX = hx; if (hx > maxX) maxX = hx
+                    if (hy < minY) minY = hy; if (hy > maxY) maxY = hy
                 }
                 s.add(event.x, event.y, event.pressure, event.eventTime)
-                invalidate()
+                if (event.x < minX) minX = event.x; if (event.x > maxX) maxX = event.x
+                if (event.y < minY) minY = event.y; if (event.y > maxY) maxY = event.y
+                // 只无效化新增线段附近区域,不整屏刷
+                invalidateSegment(minX, minY, maxX, maxY)
             }
             MotionEvent.ACTION_UP -> {
+                currentStroke?.let { bakeStroke(it) }
                 currentStroke = null
                 removeCallbacks(idleRunnable)
                 postDelayed(idleRunnable, idleTimeoutMs)
@@ -204,6 +300,7 @@ class MagicBookView(context: Context) : View(context) {
         currentStroke?.let { strokes.remove(it) }
         currentStroke = null
         removeCallbacks(idleRunnable)
+        bakeAllStrokes()
         invalidate()
     }
 
@@ -213,10 +310,15 @@ class MagicBookView(context: Context) : View(context) {
     fun startFade(onDone: () -> Unit) {
         removeCallbacks(idleRunnable)
         mode = Mode.FADING
-        fadeStep = 0
         onFadeDone = onDone
-        invalidate()
-        postDelayed(fadeRunnable, fadeIntervalMs)
+        when (fadeStyle) {
+            FadeStyle.STROKE_BY_STROKE -> postDelayed(fadeRunnable, fadeStrokeIntervalMs)
+            FadeStyle.GRAY_STEPS -> {
+                fadeStep = 0
+                invalidateAllStrokeBounds()
+                postDelayed(fadeRunnable, fadeIntervalMs)
+            }
+        }
     }
 
     /** 渐隐完成后进入答案模式。 */
@@ -252,6 +354,7 @@ class MagicBookView(context: Context) : View(context) {
         fadeStep = -1
         strokes.clear()
         currentStroke = null
+        bakeAllStrokes()
         clearAnswer()
         mode = Mode.WRITING
         invalidate()
@@ -274,11 +377,21 @@ class MagicBookView(context: Context) : View(context) {
         when (mode) {
             Mode.WRITING -> {
                 if (strokes.isEmpty() && currentStroke == null) drawHint(canvas)
-                drawStrokes(canvas, Color.BLACK)
+                // 已完成笔迹来自烘焙位图,只有当前一笔按路径实画
+                inkBitmap?.let { canvas.drawBitmap(it, 0f, 0f, null) }
+                currentStroke?.let { s ->
+                    inkPaint.color = Color.BLACK
+                    inkPaint.strokeWidth = baseStrokeWidth * (0.6f + 0.8f * s.avgPressure())
+                    canvas.drawPath(s.path(), inkPaint)
+                }
             }
-            Mode.FADING -> {
-                val color = fadeColors.getOrElse(fadeStep) { fadeColors.last() }
-                drawStrokes(canvas, color)
+            Mode.FADING -> when (fadeStyle) {
+                FadeStyle.STROKE_BY_STROKE ->
+                    inkBitmap?.let { canvas.drawBitmap(it, 0f, 0f, null) }
+                FadeStyle.GRAY_STEPS -> {
+                    val color = fadeColors.getOrElse(fadeStep) { fadeColors.last() }
+                    drawStrokes(canvas, color)
+                }
             }
             Mode.ANSWERING -> drawAnswer(canvas)
         }
@@ -290,6 +403,7 @@ class MagicBookView(context: Context) : View(context) {
             inkPaint.strokeWidth = baseStrokeWidth * (0.6f + 0.8f * stroke.avgPressure())
             canvas.drawPath(stroke.path(), inkPaint)
         }
+        inkPaint.color = Color.BLACK
     }
 
     private fun drawHint(canvas: Canvas) {
