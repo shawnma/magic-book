@@ -89,7 +89,12 @@ class MagicBookView(context: Context) : View(context) {
     private var answerRevealedFired = false
     private var answerLayout: StaticLayout? = null
 
-    private val pagePadding = dp(36f)
+    // ---- 排版:按屏幕短边比例自适应(墨水屏 density 配置常不可靠,不用 sp) ----
+    var answerTextRatio = 0.045f   // 答案字号 = 短边 × 比例
+    var hintTextRatio = 0.032f
+    var pagePaddingRatio = 0.06f
+
+    private var pagePadding = dp(36f)
     private val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.BLACK
         textSize = sp(24f)
@@ -100,6 +105,16 @@ class MagicBookView(context: Context) : View(context) {
         textSize = sp(18f)
         textAlign = Paint.Align.CENTER
         typeface = textPaint.typeface
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        val shortEdge = minOf(w, h).toFloat()
+        if (shortEdge <= 0f) return
+        textPaint.textSize = shortEdge * answerTextRatio
+        hintPaint.textSize = shortEdge * hintTextRatio
+        pagePadding = shortEdge * pagePaddingRatio
+        if (answerLayout != null) rebuildAnswerLayout()
     }
 
     private val revealRunnable = object : Runnable {
@@ -294,7 +309,7 @@ class MagicBookView(context: Context) : View(context) {
         val textWidth = (width - 2 * pagePadding).toInt().coerceAtLeast(1)
         answerLayout = StaticLayout.Builder.obtain(visible, 0, visible.length, textPaint, textWidth)
             .setAlignment(Layout.Alignment.ALIGN_NORMAL)
-            .setLineSpacing(dp(6f), 1.1f)
+            .setLineSpacing(textPaint.textSize * 0.25f, 1.1f)
             .build()
     }
 
