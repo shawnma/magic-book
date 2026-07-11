@@ -58,7 +58,7 @@ class MagicBookClient(apiKey: String) {
         }
 
         val params = MessageCreateParams.builder()
-            .model(Model.of("claude-opus-4-8"))
+            .model(Model.of("claude-sonnet-5"))
             .maxTokens(1024L)
             .system(PERSONA)
             .messages(messages)
