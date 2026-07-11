@@ -141,6 +141,12 @@ class MagicBookView(context: Context) : View(context) {
     var hintTextRatio = 0.032f
     var pagePaddingRatio = 0.06f
 
+    // ---- 答案的"手写感"动态排布 ----
+    var answerTopRatio = 0.26f       // 文字块从页面高度的该比例处开始
+    var lineJitterXRatio = 0.35f     // 每行水平抖动幅度(× 字号)
+    var lineJitterYRatio = 0.10f     // 每行垂直抖动幅度(× 字号)
+    var lineMaxRotationDeg = 1.6f    // 每行最大旋转角度
+
     private var pagePadding = dp(36f)
     private val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.BLACK
@@ -410,20 +416,44 @@ class MagicBookView(context: Context) : View(context) {
         canvas.drawText("写下你的问题 …", width / 2f, height / 2f, hintPaint)
     }
 
+    /**
+     * 逐行手绘答案:每行带确定性的轻微偏移与旋转,像一只看不见的手一行行写出来,
+     * 而不是排版引擎印上去的。抖动以行号为种子,重绘之间完全稳定(墨水屏不闪)。
+     */
     private fun drawAnswer(canvas: Canvas) {
         val layout = answerLayout ?: return
+        val text = visibleText
         canvas.save()
-        canvas.translate(pagePadding, pagePadding)
-        layout.draw(canvas)
+        canvas.translate(pagePadding, height * answerTopRatio)
+        for (line in 0 until layout.lineCount) {
+            val start = layout.getLineStart(line)
+            val end = layout.getLineVisibleEnd(line)
+            if (start >= end) continue
+            val baseline = layout.getLineBaseline(line).toFloat()
+            val left = layout.getLineLeft(line)
+            val x = left + jitter(line * 7919L + 1, textPaint.textSize * lineJitterXRatio)
+            val y = baseline + jitter(line * 104729L + 2, textPaint.textSize * lineJitterYRatio)
+            val rot = jitter(line * 1299709L + 3, lineMaxRotationDeg)
+            canvas.save()
+            canvas.rotate(rot, x, y)
+            canvas.drawText(text, start, end, x, y, textPaint)
+            canvas.restore()
+        }
         canvas.restore()
     }
 
+    /** 确定性伪随机抖动,范围 [-amp, amp]。 */
+    private fun jitter(seed: Long, amp: Float): Float =
+        (kotlin.random.Random(seed).nextFloat() * 2f - 1f) * amp
+
+    private var visibleText: String = ""
+
     private fun rebuildAnswerLayout() {
-        val visible = answerText.substring(0, visibleChars)
+        visibleText = answerText.substring(0, visibleChars)
         val textWidth = (width - 2 * pagePadding).toInt().coerceAtLeast(1)
-        answerLayout = StaticLayout.Builder.obtain(visible, 0, visible.length, textPaint, textWidth)
-            .setAlignment(Layout.Alignment.ALIGN_NORMAL)
-            .setLineSpacing(textPaint.textSize * 0.25f, 1.1f)
+        answerLayout = StaticLayout.Builder.obtain(visibleText, 0, visibleText.length, textPaint, textWidth)
+            .setAlignment(Layout.Alignment.ALIGN_CENTER)
+            .setLineSpacing(textPaint.textSize * 0.3f, 1.12f)
             .build()
     }
 
